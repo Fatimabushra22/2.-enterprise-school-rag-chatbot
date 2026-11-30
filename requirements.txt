@@ -5,5 +5,7 @@ langgraph
 groq
 python-dotenv
 streamlit
-requests
 pandas
+fastapi
+uvicorn
+requests

@@ -1,143 +1,157 @@
-﻿import os
-import re
+﻿import streamlit as st
+import pandas as pd
+import requests
 from dotenv import load_dotenv
-from typing import TypedDict, List
-from groq import Groq
-
-from langchain_core.documents import Document
-from langchain_core.messages import HumanMessage, BaseMessage
-from langchain_core.vectorstores import InMemoryVectorStore
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
-from langgraph.graph import StateGraph, START, END
-from database import query_enterprise_db
+from langchain_core.messages import HumanMessage, AIMessage
 
 load_dotenv()
 
-def call_groq(messages, temperature=0.2):
-    client = Groq(api_key=os.getenv("GROQ_API_KEY", "").strip())
-    completion = client.chat.completions.create(
-        model="openai/gpt-oss-120b",
-        messages=messages,
-        temperature=temperature
-    )
-    return completion.choices[0].message.content
+API_URL = "http://127.0.0.1:8000"
 
+st.set_page_config(page_title="Enterprise School Management AI", page_icon="🏫", layout="wide")
 
-def calculate_school_fee(grade: int, stream: str = "general", has_sibling: bool = False, bus_zone: str = "none") -> str:
-    if 1 <= grade <= 5:
-        tuition = 13500
-    elif 6 <= grade <= 8:
-        tuition = 16500
-    elif 9 <= grade <= 10:
-        tuition = 18000
-    elif 11 <= grade <= 12:
-        tuition = 22500 if "science" in stream.lower() else 20400
+@st.cache_data
+def fetch_vectors():
+    resp = requests.get(f"{API_URL}/vectors")
+    resp.raise_for_status()
+    return resp.json()["records"]
+
+try:
+    all_records = fetch_vectors()
+except Exception:
+    st.error("⚠️ FastAPI backend is offline. Start it first using: `uvicorn main:app --reload`")
+    st.stop()
+
+# --- SIDEBAR: RBAC & EMBEDDINGS INSPECTOR ---
+with st.sidebar:
+    st.header("🔐 Role-Based Access (RBAC)")
+    user_role = st.radio("Select Active Portal Role:", ["Director", "Teacher", "Parent / Student"])
+    if user_role == "Director":
+        st.success("Executive Access: Policies + Staff/Classes + Profit & Investments")
+    elif user_role == "Teacher":
+        st.info("Faculty Access: Policies + Class Strength & Staff (Finances Locked)")
     else:
-        return "Invalid grade (must be 1–12)."
+        st.warning("Public Access: School Policies & Fee Calculators Only")
 
-    discount = int(tuition * 0.15) if has_sibling else 0
-    bus_fee = {"none": 0, "a": 5400, "b": 7200, "c": 9000}.get(bus_zone.lower().strip(), 0)
-    total = (tuition - discount) + bus_fee
-    return f"Grade {grade} Quarterly Fee: Base ₹{tuition:,} - Sibling Discount ₹{discount:,} + Bus Zone {bus_zone.upper()} ₹{bus_fee:,} = ₹{total:,}."
+    st.divider()
+    st.header("🧠 RAG & Embeddings Inspector")
+    categories = sorted({rec["metadata"].get("category", "General") for rec in all_records})
 
-def calculate_late_fine(days_late: int, fine_type: str = "fee") -> str:
-    if fine_type.lower() == "library":
-        return f"Library Overdue Fine ({days_late} days @ ₹5/day) = ₹{max(0, days_late) * 5:,}."
-    chargeable = max(0, days_late - 5)
-    return f"Late Fee Fine ({days_late} days late, 5-day grace, {chargeable} chargeable days @ ₹50/day) = ₹{chargeable * 50:,}."
+    c1, c2 = st.columns(2)
+    c1.metric("Policy Files", "5")
+    c2.metric("Vector Chunks", len(all_records))
 
-class ChatState(TypedDict):
-    question: str
-    user_role: str
-    category_filter: str
-    chat_history: List[BaseMessage]
-    context_docs: List[Document]
-    tool_used: str
-    tool_output: str
-    answer: str
+    selected_category = st.selectbox("Filter Policy Search:", ["All Categories"] + categories)
+    chunk_idx = st.slider("Inspect Vector Chunk (1–32):", 1, len(all_records), 1)
+    chosen = all_records[chunk_idx - 1]
+    st.caption(f"File: `{chosen['metadata'].get('source')}` | ID: `{chosen['metadata'].get('document_id')}`")
+    st.text_area("Chunk Text:", chosen["text"], height=100, disabled=True)
+    vec = chosen["vector"]
+    st.code(f"Dim: {len(vec)} | [{', '.join(f'{x:.4f}' for x in vec[:8])}, ...]", language="python")
 
-def build_rag_agent():
-    embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
-    vector_store = InMemoryVectorStore.load("vector_store.json", embeddings)
+    if st.button("🗑️ Clear Chat History"):
+        st.session_state.messages = []
+        st.rerun()
 
-    def retrieve_node(state: ChatState):
-        if state["category_filter"] != "All Categories":
-            docs = vector_store.similarity_search(
-                state["question"], k=3,
-                filter=lambda doc: doc.metadata.get("category") == state["category_filter"]
-            )
-        else:
-            docs = vector_store.similarity_search(state["question"], k=3)
-        return {"context_docs": docs}
+# --- MAIN PORTAL TABS ---
+st.title("🏫 Greenwood International — Enterprise School Management Portal")
+st.caption(f"Logged in as: **{user_role}** | Architecture: `main.py` (FastAPI) + `agent_rag.py` (LangGraph & RAG) + `database.py` (SQLite) + `app.py` (UI)")
 
-    def agent_tool_node(state: ChatState):
-        q = state["question"].lower()
+tab_chat, tab_dashboard = st.tabs(["💬 AI Assistant Chatbot", "📊 Enterprise School Dashboard"])
 
-        if any(w in q for w in ["profit", "invest", "revenue", "surplus", "expense", "capex", "financial"]):
-            return {
-                "tool_used": f"SQLite Finance DB ({state['user_role']} View)",
-                "tool_output": query_enterprise_db("finance", state["user_role"])
+with tab_chat:
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+
+    for msg in st.session_state.messages:
+        with st.chat_message("user" if isinstance(msg, HumanMessage) else "assistant"):
+            st.markdown(msg.content)
+
+    if user_input := st.chat_input("Ask about policies, class student counts, teachers, or school profit & investments..."):
+        with st.chat_message("user"):
+            st.markdown(user_input)
+
+        history_payload = [
+            {"role": "user" if isinstance(m, HumanMessage) else "assistant", "content": m.content}
+            for m in st.session_state.messages
+        ]
+
+        response = requests.post(
+            f"{API_URL}/chat",
+            json={
+                "question": user_input,
+                "user_role": user_role,
+                "category_filter": selected_category,
+                "chat_history": history_payload
             }
-
-        if any(w in q for w in ["how many student", "student count", "students in", "class teacher", "teachers", "faculty", "director", "principal", "chairman", "strength"]):
-            return {
-                "tool_used": f"SQLite Academic DB ({state['user_role']} View)",
-                "tool_output": query_enterprise_db("academic", state["user_role"])
-            }
-
-        if any(w in q for w in ["fine", "overdue", "late"]):
-            days_match = re.search(r"(\d+)\s*day", q)
-            days = int(days_match.group(1)) if days_match else 0
-            if days > 0:
-                f_type = "library" if any(w in q for w in ["library", "book"]) else "fee"
-                return {
-                    "tool_used": "Fine Calculator Tool",
-                    "tool_output": calculate_late_fine(days, f_type)
-                }
-
-        if any(w in q for w in ["calculate", "quarterly fee", "total fee", "tuition fee"]) and any(w in q for w in ["grade", "class"]):
-            grade_match = re.search(r"(?:grade|class)\s*(\d+)", q)
-            if grade_match:
-                grade = int(grade_match.group(1))
-                stream = "science" if "science" in q else "general"
-                sibling = "sibling" in q
-                zone_match = re.search(r"zone\s*([abc])", q)
-                zone = zone_match.group(1) if zone_match else "none"
-                return {
-                    "tool_used": "Fee Calculator Tool",
-                    "tool_output": calculate_school_fee(grade, stream, sibling, zone)
-                }
-
-        return {"tool_used": "RAG Vector Search", "tool_output": ""}
-
-    def generate_node(state: ChatState):
-        context_text = "\n\n".join(
-            f"[Source: {d.metadata.get('title', d.metadata.get('source'))}]\n{d.page_content}"
-            for d in state["context_docs"]
         )
-        tool_section = f"\n\nAI Agent Tool Result:\n{state['tool_output']}" if state["tool_output"] else ""
-        system_prompt = (
-            f"You are an Enterprise School Management AI Assistant helping a '{state['user_role']}'. "
-            "Answer ONLY using the retrieved policy context and tool output below. "
-            "If the tool output says ACCESS DENIED, clearly explain that their role lacks permission.\n\n"
-            f"Policy Context:\n{context_text}{tool_section}"
-        )
+        result = response.json()
 
-        oai_msgs = [{"role": "system", "content": system_prompt}]
-        for m in state["chat_history"]:
-            role = "user" if isinstance(m, HumanMessage) else "assistant"
-            oai_msgs.append({"role": role, "content": m.content})
-        oai_msgs.append({"role": "user", "content": state["question"]})
+        with st.chat_message("assistant"):
+            if result.get("tool_output"):
+                if "ACCESS DENIED" in result["tool_output"]:
+                    st.error(f"🔒 **RBAC Security Block:** {result['tool_output']}")
+                else:
+                    st.info(f"🛠️ **AI Agent Tool Used ({result['tool_used']}):** {result['tool_output']}")
+            st.markdown(result["answer"])
+            with st.expander("📄 View Retrieved Policy Sources & Metadata"):
+                for doc in result.get("context_docs", []):
+                    meta = doc["metadata"]
+                    st.markdown(f"**{meta.get('title', meta.get('source'))}** (`{meta.get('document_id', '')}`)")
+                    st.caption(doc["page_content"][:250] + "...")
 
-        return {"answer": call_groq(oai_msgs, temperature=0.2)}
+        st.session_state.messages.append(HumanMessage(content=user_input))
+        st.session_state.messages.append(AIMessage(content=result["answer"]))
 
-    workflow = StateGraph(ChatState)
-    workflow.add_node("retrieve", retrieve_node)
-    workflow.add_node("agent_tool", agent_tool_node)
-    workflow.add_node("generate", generate_node)
-    workflow.add_edge(START, "retrieve")
-    workflow.add_edge("retrieve", "agent_tool")
-    workflow.add_edge("agent_tool", "generate")
-    workflow.add_edge("generate", END)
+with tab_dashboard:
+    dash_data = requests.get(f"{API_URL}/dashboard").json()
+    df_classes = pd.DataFrame(dash_data["classes"])
+    df_teachers = pd.DataFrame(dash_data["teachers"])
+    df_directors = pd.DataFrame(dash_data["directors"])
+    df_fin = pd.DataFrame(dash_data["finance"])
+    df_logs = pd.DataFrame(dash_data["logs"])
 
-    return vector_store, workflow.compile()
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Enrolled Students", int(df_classes["Total Students"].sum()))
+    m2.metric("Active Class Sections", len(df_classes))
+    m3.metric("Faculty Members", len(df_teachers))
+    m4.metric("Board Directors", len(df_directors))
+
+    st.divider()
+    st.subheader("💰 School Revenue, Net Profit & Capital Investments (Director Access Only)")
+    if user_role == "Director":
+        rev = df_fin[df_fin["Category"] == "Revenue"]["Amount (₹)"].sum()
+        exp = df_fin[df_fin["Category"] == "Expense"]["Amount (₹)"].sum()
+        inv = df_fin[df_fin["Category"] == "Investment"]["Amount (₹)"].sum()
+        profit = rev - exp
+
+        f1, f2, f3, f4 = st.columns(4)
+        f1.metric("Total Annual Revenue", f"₹{rev:,.0f}")
+        f2.metric("Net Operating Profit", f"₹{profit:,.0f}", delta=f"Expenses: ₹{exp:,.0f}")
+        f3.metric("Capital Investments", f"₹{inv:,.0f}")
+        f4.metric("Net Surplus After CapEx", f"₹{profit - inv:,.0f}")
+
+        c_chart, c_tbl = st.columns([1, 1.5])
+        with c_chart:
+            st.bar_chart(df_fin[df_fin["Category"] == "Investment"].set_index("Item")[["Amount (₹)"]])
+        with c_tbl:
+            st.dataframe(df_fin, use_container_width=True, hide_index=True)
+    else:
+        st.error("🔒 Access Restricted: Switch to **Director** in the sidebar to view Revenue, Profit, and Capital Investments.")
+
+    st.divider()
+    st.subheader("🎓 Class-Wise Student Strength & Faculty Directory")
+    if user_role in ["Director", "Teacher"]:
+        c1, c2 = st.columns(2)
+        c1.dataframe(df_classes, use_container_width=True, hide_index=True)
+        c2.dataframe(df_teachers, use_container_width=True, hide_index=True)
+    else:
+        st.warning("🔒 Internal class headcounts and staff rosters are hidden for Parents / Students.")
+
+    st.subheader("🏛️ School Board of Directors")
+    st.dataframe(df_directors, use_container_width=True, hide_index=True)
+
+    if user_role == "Director":
+        st.divider()
+        st.subheader("📋 Recent AI Chatbot Audit Logs")
+        st.dataframe(df_logs, use_container_width=True, hide_index=True)
