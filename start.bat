@@ -5,7 +5,7 @@ echo Starting Greenwood International School AI System
 echo ==================================================
 
 echo [1/2] Starting FastAPI Backend on http://127.0.0.1:8000...
-start "FastAPI Server" cmd /k "call venv\Scripts\activate && uvicorn main:app --reload"
+start "FastAPI Server" cmd /k "call venv\Scripts\activate && python -m uvicorn main:app --reload"
 
 echo Waiting 3 seconds for RAG Agent and Vector Store to load...
 timeout /t 3 /nobreak >nul

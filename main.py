@@ -1,9 +1,12 @@
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from typing import List, Dict, Any
 from langchain_core.messages import HumanMessage, AIMessage
 from database import init_db, get_dashboard_data, log_chat_query
 from agent_rag import build_rag_agent
+
+load_dotenv()
 
 app = FastAPI(
     title="Greenwood International — School RAG API",
